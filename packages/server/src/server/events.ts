@@ -380,19 +380,8 @@ interface PushStream {
     resolve: () => void;
 }
 
-export interface WebhookSubscription extends ActiveSubscription {
-    key: string;
-    url: string;
-    /**
-     * Secrets for HMAC signing. Newest first; up to two retained so the server
-     * can dual-sign during rotation. Populated entirely from client-supplied
-     * `delivery.secret` values across refreshes.
-     */
-    secrets: string[];
-    /** Log seq at or before which all deliveries are acked or abandoned. */
-    acknowledgedSeq: number;
-    expiresAt: number;
-    deliveryStatus: WebhookDeliveryStatus;
+export interface WebhookSubscription extends WebhookSubscriptionData {
+    ctx: ServerContext;
     pollTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -437,16 +426,35 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 /**
+ * Serializable webhook subscription data. This is what
+ * {@link WebhookSubscriptionStore} persists — it excludes runtime-only
+ * fields (ctx, pollTimer) that cannot be serialized.
+ */
+export interface WebhookSubscriptionData<P = Record<string, unknown>> {
+    key: string;
+    id: string;
+    eventName: string;
+    params: P;
+    cursor: string | null;
+    internalCheckCursor: string | null;
+    url: string;
+    secrets: string[];
+    acknowledgedSeq: number;
+    expiresAt: number;
+    deliveryStatus: WebhookDeliveryStatus;
+}
+
+/**
  * Pluggable storage for webhook subscriptions. The default in-memory
  * implementation works for long-running servers; serverless deployments
  * (Lambda, Cloudflare Workers) provide a persistent-backed implementation
  * (e.g. DynamoDB, KV) so subscriptions survive across invocations.
  */
-export interface WebhookSubscriptionStore {
-    get(key: string): Promise<WebhookSubscription | undefined>;
-    put(key: string, sub: WebhookSubscription): Promise<void>;
+export interface WebhookSubscriptionStore<P = Record<string, unknown>> {
+    get(key: string): Promise<WebhookSubscriptionData<P> | undefined>;
+    put(key: string, sub: WebhookSubscriptionData<P>): Promise<void>;
     delete(key: string): Promise<void>;
-    listByEvent(eventName: string): Promise<WebhookSubscription[]>;
+    listByEvent(eventName: string): Promise<WebhookSubscriptionData<P>[]>;
     count(): Promise<number>;
 }
 
@@ -455,18 +463,18 @@ export interface WebhookSubscriptionStore {
  * where subscriptions live for the process lifetime.
  */
 export class InMemoryWebhookSubscriptionStore implements WebhookSubscriptionStore {
-    private _subs = new Map<string, WebhookSubscription>();
+    private _subs = new Map<string, WebhookSubscriptionData>();
 
-    async get(key: string): Promise<WebhookSubscription | undefined> {
+    async get(key: string): Promise<WebhookSubscriptionData | undefined> {
         return this._subs.get(key);
     }
-    async put(key: string, sub: WebhookSubscription): Promise<void> {
+    async put(key: string, sub: WebhookSubscriptionData): Promise<void> {
         this._subs.set(key, sub);
     }
     async delete(key: string): Promise<void> {
         this._subs.delete(key);
     }
-    async listByEvent(eventName: string): Promise<WebhookSubscription[]> {
+    async listByEvent(eventName: string): Promise<WebhookSubscriptionData[]> {
         return [...this._subs.values()].filter(s => s.eventName === eventName);
     }
     async count(): Promise<number> {
@@ -521,6 +529,37 @@ export class ServerEventManager {
         this._getPrincipal = options.webhook?.getPrincipal ?? (ctx => ctx.http?.authInfo?.clientId);
         this._subscriptionStore = options.webhook?.subscriptionStore ?? new InMemoryWebhookSubscriptionStore();
         this._serverless = options.serverless ?? false;
+    }
+
+    /** Strips runtime-only fields before persisting to the store. */
+    private _toData(sub: WebhookSubscription): WebhookSubscriptionData {
+        return {
+            key: sub.key,
+            id: sub.id,
+            eventName: sub.eventName,
+            params: sub.params,
+            cursor: sub.cursor,
+            internalCheckCursor: sub.internalCheckCursor,
+            url: sub.url,
+            secrets: sub.secrets,
+            acknowledgedSeq: sub.acknowledgedSeq,
+            expiresAt: sub.expiresAt,
+            deliveryStatus: sub.deliveryStatus
+        };
+    }
+
+    /** Minimal stub context for serverless flush paths where no live request exists. */
+    private _stubCtx(): ServerContext {
+        return {
+            sessionId: undefined,
+            mcpReq: {
+                log: async () => {},
+                elicitInput: async () => ({ action: 'reject' }) as never,
+                notify: async () => {},
+                id: 'flush',
+                signal: new AbortController().signal
+            }
+        } as unknown as ServerContext;
     }
 
     /**
@@ -673,7 +712,8 @@ export class ServerEventManager {
                     await this._subscriptionStore.delete(sub.key);
                     continue;
                 }
-                const tick = await this._runCheckTick(event, name, sub.params, sub.internalCheckCursor, sub.ctx);
+                const ctx = 'ctx' in sub ? (sub as WebhookSubscription).ctx : this._stubCtx();
+                const tick = await this._runCheckTick(event, name, sub.params, sub.internalCheckCursor, ctx);
                 if ('error' in tick) continue;
                 sub.internalCheckCursor = tick.nextInternalCheckCursor;
                 for (const occ of tick.events) {
@@ -797,7 +837,7 @@ export class ServerEventManager {
             }
         }
         void (async () => {
-            const allSubs: WebhookSubscription[] = [];
+            const allSubs: WebhookSubscriptionData[] = [];
             for (const name of this._events.keys()) {
                 const subs = await this._subscriptionStore.listByEvent(name);
                 allSubs.push(...subs);
@@ -1305,20 +1345,22 @@ export class ServerEventManager {
 
         const expiresAt = Date.now() + ttl;
         const headSeq = event.log.nextSeq - 1;
-        const sub: WebhookSubscription = existing ?? {
-            id,
-            key,
-            eventName: params.name,
-            params: paramsResult.params,
-            cursor,
-            internalCheckCursor: null,
-            ctx,
-            url: params.delivery.url,
-            secrets: [params.delivery.secret],
-            acknowledgedSeq: headSeq,
-            expiresAt,
-            deliveryStatus: { active: true, lastDeliveryAt: null, lastError: null }
-        };
+        const sub: WebhookSubscription = existing
+            ? { ...existing, ctx }
+            : {
+                  id,
+                  key,
+                  eventName: params.name,
+                  params: paramsResult.params,
+                  cursor,
+                  internalCheckCursor: null,
+                  ctx,
+                  url: params.delivery.url,
+                  secrets: [params.delivery.secret],
+                  acknowledgedSeq: headSeq,
+                  expiresAt,
+                  deliveryStatus: { active: true, lastDeliveryAt: null, lastError: null }
+              };
 
         sub.cursor = cursor;
         // Secret rotation: if the supplied secret differs, retain previous
@@ -1332,7 +1374,7 @@ export class ServerEventManager {
         sub.deliveryStatus = { ...sub.deliveryStatus, active: true, failedSince: null };
 
         if (isNew) {
-            await this._subscriptionStore.put(key, sub);
+            await this._subscriptionStore.put(key, this._toData(sub));
         }
 
         // Initial check tick.
@@ -1352,6 +1394,10 @@ export class ServerEventManager {
 
         if (isNew && this._pushOptions.pollDriven) {
             this._scheduleWebhookPoll(sub, event, nextPollMs);
+        }
+
+        if (!isNew) {
+            await this._subscriptionStore.put(key, this._toData(sub));
         }
 
         for (const occ of backlog) void this._deliverWebhook(sub, occ);
@@ -1449,7 +1495,7 @@ export class ServerEventManager {
         return 'connection_refused';
     }
 
-    private async _postWebhook(sub: WebhookSubscription, msgId: string, body: string, occurrenceSeq?: number): Promise<void> {
+    private async _postWebhook(sub: WebhookSubscriptionData, msgId: string, body: string, occurrenceSeq?: number): Promise<void> {
         if (new TextEncoder().encode(body).length > WEBHOOK_MAX_BODY_BYTES) {
             console.error(`[events] webhook body for ${sub.id} exceeds ${WEBHOOK_MAX_BODY_BYTES} bytes; dropping`);
             sub.deliveryStatus = {
@@ -1520,7 +1566,7 @@ export class ServerEventManager {
         }
     }
 
-    private _deliverWebhook(sub: WebhookSubscription, occurrence: EventOccurrence | null): Promise<void> {
+    private _deliverWebhook(sub: WebhookSubscriptionData, occurrence: EventOccurrence | null): Promise<void> {
         if (occurrence === null) return Promise.resolve();
         const event = this._events.get(sub.eventName);
         const seq = occurrence.cursor ? event?.log.cursorMap.get(occurrence.cursor) : undefined;
@@ -1532,16 +1578,17 @@ export class ServerEventManager {
      * to the callback URL. `webhook-id` is `msg_<type>_<random>` so receivers can
      * dedup retries.
      */
-    private _deliverWebhookControl(sub: WebhookSubscription, envelope: WebhookControlEnvelope): Promise<void> {
+    private _deliverWebhookControl(sub: WebhookSubscriptionData, envelope: WebhookControlEnvelope): Promise<void> {
         const msgId = `msg_${envelope.type}_${(this._eventCounter++).toString(36)}`;
         return this._postWebhook(sub, msgId, JSON.stringify(envelope));
     }
 
-    private async _teardownWebhookSub(sub: WebhookSubscription, ctx?: ServerContext): Promise<void> {
-        if (sub.pollTimer) clearTimeout(sub.pollTimer);
+    private async _teardownWebhookSub(sub: WebhookSubscriptionData, ctx?: ServerContext): Promise<void> {
+        if ('pollTimer' in sub && sub.pollTimer) clearTimeout(sub.pollTimer as ReturnType<typeof setTimeout>);
         const event = this._events.get(sub.eventName);
-        if (event?.hooks?.onUnsubscribe) {
-            await Promise.resolve(event.hooks.onUnsubscribe(sub.id, sub.params, ctx ?? sub.ctx)).catch(() => {});
+        const effectiveCtx = ctx ?? ('ctx' in sub ? (sub as WebhookSubscription).ctx : undefined);
+        if (event?.hooks?.onUnsubscribe && effectiveCtx) {
+            await Promise.resolve(event.hooks.onUnsubscribe(sub.id, sub.params, effectiveCtx)).catch(() => {});
         }
     }
 

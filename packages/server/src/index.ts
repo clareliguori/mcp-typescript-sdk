@@ -20,6 +20,7 @@ export type {
     RegisteredEvent,
     ServerEventManagerOptions,
     WebhookSubscription,
+    WebhookSubscriptionData,
     WebhookSubscriptionStore
 } from './server/events.js';
 export { InMemoryWebhookSubscriptionStore, ServerEventManager } from './server/events.js';

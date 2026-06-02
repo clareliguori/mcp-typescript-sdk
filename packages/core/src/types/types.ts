@@ -398,6 +398,11 @@ export type RootsListChangedNotification = Infer<typeof RootsListChangedNotifica
 export type EventDeliveryMode = Infer<typeof EventDeliveryModeSchema>;
 export type EventDescriptor = Infer<typeof EventDescriptorSchema>;
 export type EventOccurrence = Infer<typeof EventOccurrenceSchema>;
+/**
+ * Generic version of EventOccurrence that allows typing the `data` field.
+ * Use `EventOccurrence` (unparameterized) for the general case.
+ */
+export type TypedEventOccurrence<T = Record<string, unknown>> = Omit<EventOccurrence, 'data'> & { data: T };
 export type EventSubscriptionError = Infer<typeof EventSubscriptionErrorSchema>;
 export type ListEventsRequest = Infer<typeof ListEventsRequestSchema>;
 export type ListEventsResult = Infer<typeof ListEventsResultSchema>;
