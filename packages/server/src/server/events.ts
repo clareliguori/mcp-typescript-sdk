@@ -275,6 +275,13 @@ export interface EventWebhookOptions {
      * `undefined`. Defaults to `ctx.http?.authInfo?.clientId`.
      */
     getPrincipal?: (ctx: ServerContext) => string | undefined;
+    /**
+     * Pluggable subscription store. Defaults to an in-memory Map.
+     * Provide a persistent implementation (DynamoDB, KV, etc.) for
+     * serverless deployments where subscriptions must survive across
+     * invocations.
+     */
+    subscriptionStore?: WebhookSubscriptionStore;
 }
 
 /**
@@ -310,6 +317,13 @@ export interface ServerEventManagerOptions {
      * Webhook behaviour. If omitted, webhook mode is disabled.
      */
     webhook?: EventWebhookOptions;
+    /**
+     * When `true`, disables internal timers (poll loops, reaper, heartbeat)
+     * that assume a long-running process. Serverless deployments call
+     * {@linkcode ServerEventManager.flush | flush()} explicitly from their
+     * event-driven trigger instead.
+     */
+    serverless?: boolean;
 }
 
 interface LogEntry {
@@ -366,7 +380,7 @@ interface PushStream {
     resolve: () => void;
 }
 
-interface WebhookSubscription extends ActiveSubscription {
+export interface WebhookSubscription extends ActiveSubscription {
     key: string;
     url: string;
     /**
@@ -423,6 +437,44 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 /**
+ * Pluggable storage for webhook subscriptions. The default in-memory
+ * implementation works for long-running servers; serverless deployments
+ * (Lambda, Cloudflare Workers) provide a persistent-backed implementation
+ * (e.g. DynamoDB, KV) so subscriptions survive across invocations.
+ */
+export interface WebhookSubscriptionStore {
+    get(key: string): Promise<WebhookSubscription | undefined>;
+    put(key: string, sub: WebhookSubscription): Promise<void>;
+    delete(key: string): Promise<void>;
+    listByEvent(eventName: string): Promise<WebhookSubscription[]>;
+    count(): Promise<number>;
+}
+
+/**
+ * Default in-memory subscription store. Suitable for long-running servers
+ * where subscriptions live for the process lifetime.
+ */
+export class InMemoryWebhookSubscriptionStore implements WebhookSubscriptionStore {
+    private _subs = new Map<string, WebhookSubscription>();
+
+    async get(key: string): Promise<WebhookSubscription | undefined> {
+        return this._subs.get(key);
+    }
+    async put(key: string, sub: WebhookSubscription): Promise<void> {
+        this._subs.set(key, sub);
+    }
+    async delete(key: string): Promise<void> {
+        this._subs.delete(key);
+    }
+    async listByEvent(eventName: string): Promise<WebhookSubscription[]> {
+        return [...this._subs.values()].filter(s => s.eventName === eventName);
+    }
+    async count(): Promise<number> {
+        return this._subs.size;
+    }
+}
+
+/**
  * Manages event registration and delivery for an MCP server. Registers
  * handlers for `events/list`, `events/poll`, `events/stream`, `events/subscribe`,
  * and `events/unsubscribe`, and exposes {@linkcode emit | emit()} for direct
@@ -434,7 +486,8 @@ async function sha256Hex(input: string): Promise<string> {
 export class ServerEventManager {
     private _events = new Map<string, InternalRegisteredEvent>();
     private _pushStreams = new Set<PushStream>();
-    private _webhookSubs = new Map<string, WebhookSubscription>();
+    private readonly _subscriptionStore: WebhookSubscriptionStore;
+    private readonly _serverless: boolean;
     private _webhookReaper?: ReturnType<typeof setInterval>;
     private _handlersInitialized = false;
     private _eventCounter = 0;
@@ -466,6 +519,8 @@ export class ServerEventManager {
         this._fetch = options.webhook?.fetch ?? fetch;
         this._resolveHost = options.webhook?.resolveHost ?? defaultHostResolver;
         this._getPrincipal = options.webhook?.getPrincipal ?? (ctx => ctx.http?.authInfo?.clientId);
+        this._subscriptionStore = options.webhook?.subscriptionStore ?? new InMemoryWebhookSubscriptionStore();
+        this._serverless = options.serverless ?? false;
     }
 
     /**
@@ -582,11 +637,13 @@ export class ServerEventManager {
                     this._deliverToPush(stream, occurrence);
                 }
             }
-            for (const sub of this._webhookSubs.values()) {
-                if (sub.id === options.subscriptionId && sub.eventName === eventName) {
-                    void this._deliverWebhook(sub, occurrence);
+            void this._subscriptionStore.listByEvent(eventName).then(subs => {
+                for (const sub of subs) {
+                    if (sub.id === options.subscriptionId && sub.eventName === eventName) {
+                        void this._deliverWebhook(sub, occurrence);
+                    }
                 }
-            }
+            });
             return;
         }
 
@@ -594,6 +651,43 @@ export class ServerEventManager {
         this._fanOut(event, eventName, occurrence).catch(error => {
             console.error(`[events] fan-out for ${eventName} failed:`, error);
         });
+    }
+
+    /**
+     * Manually run one check-and-deliver cycle for all active webhook
+     * subscriptions of the given event (or all events if not specified).
+     * Intended for serverless deployments where internal timers are disabled.
+     *
+     * Returns the number of events delivered.
+     */
+    async flush(eventName?: string): Promise<number> {
+        let delivered = 0;
+        const eventNames = eventName ? [eventName] : [...this._events.keys()];
+        for (const name of eventNames) {
+            const event = this._events.get(name);
+            if (!event || !event.enabled) continue;
+            const subs = await this._subscriptionStore.listByEvent(name);
+            for (const sub of subs) {
+                if (sub.expiresAt <= Date.now()) {
+                    await this._teardownWebhookSub(sub);
+                    await this._subscriptionStore.delete(sub.key);
+                    continue;
+                }
+                const tick = await this._runCheckTick(event, name, sub.params, sub.internalCheckCursor, sub.ctx);
+                if ('error' in tick) continue;
+                sub.internalCheckCursor = tick.nextInternalCheckCursor;
+                for (const occ of tick.events) {
+                    if (!(await this._safeMatches(event, sub.params, occ.data, sub.id))) continue;
+                    const transformed = await this._safeTransform(event, sub.params, occ, sub.id);
+                    if (transformed) {
+                        await this._deliverWebhook(sub, transformed);
+                        delivered++;
+                    }
+                }
+                await this._subscriptionStore.put(sub.key, sub);
+            }
+        }
+        return delivered;
     }
 
     private _appendToLog(
@@ -632,8 +726,8 @@ export class ServerEventManager {
             if (!(await this._safeMatches(event, stream.sub.params, occurrence.data, stream.sub.id))) continue;
             this._deliverToPush(stream, await this._safeTransform(event, stream.sub.params, occurrence, stream.sub.id));
         }
-        for (const sub of this._webhookSubs.values()) {
-            if (sub.eventName !== eventName) continue;
+        const webhookSubs = await this._subscriptionStore.listByEvent(eventName);
+        for (const sub of webhookSubs) {
             if (!(await this._safeMatches(event, sub.params, occurrence.data, sub.id))) continue;
             void this._deliverWebhook(sub, await this._safeTransform(event, sub.params, occurrence, sub.id));
         }
@@ -702,21 +796,35 @@ export class ServerEventManager {
                 this._closeStream(stream);
             }
         }
-        for (const [key, webhook] of this._webhookSubs) {
-            if (webhook.id === subscriptionId) {
-                void this._deliverWebhookControl(webhook, { type: 'terminated', error });
-                void this._teardownWebhookSub(webhook);
-                this._webhookSubs.delete(key);
+        void (async () => {
+            const allSubs: WebhookSubscription[] = [];
+            for (const name of this._events.keys()) {
+                const subs = await this._subscriptionStore.listByEvent(name);
+                allSubs.push(...subs);
             }
-        }
+            for (const webhook of allSubs) {
+                if (webhook.id === subscriptionId) {
+                    void this._deliverWebhookControl(webhook, { type: 'terminated', error });
+                    void this._teardownWebhookSub(webhook);
+                    await this._subscriptionStore.delete(webhook.key);
+                }
+            }
+        })();
     }
 
     /** Closes all active push streams and webhook poll loops. Called on server shutdown. */
     close(): void {
         for (const stream of this._pushStreams) this._closeStream(stream);
         this._pushStreams.clear();
-        for (const sub of this._webhookSubs.values()) this._teardownWebhookSub(sub);
-        this._webhookSubs.clear();
+        void (async () => {
+            for (const name of this._events.keys()) {
+                const subs = await this._subscriptionStore.listByEvent(name);
+                for (const sub of subs) {
+                    await this._teardownWebhookSub(sub);
+                    await this._subscriptionStore.delete(sub.key);
+                }
+            }
+        })();
         if (this._webhookReaper) {
             clearInterval(this._webhookReaper);
             this._webhookReaper = undefined;
@@ -745,10 +853,12 @@ export class ServerEventManager {
             this._server.assertCanSetRequestHandler('events/unsubscribe');
             this._server.setRequestHandler('events/subscribe', (req, ctx) => this._handleSubscribe(req.params, ctx));
             this._server.setRequestHandler('events/unsubscribe', (req, ctx) => this._handleUnsubscribe(req.params, ctx));
-            const reapInterval = Math.max(1000, Math.min(this._webhookOptions.ttlMs / 4, 60_000));
-            this._webhookReaper = setInterval(() => this._reapExpiredWebhooks(), reapInterval);
-            if (typeof this._webhookReaper === 'object' && 'unref' in this._webhookReaper) {
-                (this._webhookReaper as unknown as { unref: () => void }).unref();
+            if (!this._serverless) {
+                const reapInterval = Math.max(1000, Math.min(this._webhookOptions.ttlMs / 4, 60_000));
+                this._webhookReaper = setInterval(() => this._reapExpiredWebhooks(), reapInterval);
+                if (typeof this._webhookReaper === 'object' && 'unref' in this._webhookReaper) {
+                    (this._webhookReaper as unknown as { unref: () => void }).unref();
+                }
             }
         }
 
@@ -1084,19 +1194,22 @@ export class ServerEventManager {
             this._schedulePushPoll(stream, event, initialNextPoll);
         }
 
-        stream.heartbeatTimer = setInterval(() => {
-            if (stream.closed) return;
-            void ctx.mcpReq.notify({
-                method: 'notifications/events/heartbeat',
-                params: { cursor: stream.sub.cursor, _meta: { [SUBSCRIPTION_ID_META_KEY]: requestId } }
-            });
-        }, this._pushOptions.heartbeatIntervalMs);
-        if (typeof stream.heartbeatTimer === 'object' && 'unref' in stream.heartbeatTimer) {
-            (stream.heartbeatTimer as unknown as { unref: () => void }).unref();
+        if (!this._serverless) {
+            stream.heartbeatTimer = setInterval(() => {
+                if (stream.closed) return;
+                void ctx.mcpReq.notify({
+                    method: 'notifications/events/heartbeat',
+                    params: { cursor: stream.sub.cursor, _meta: { [SUBSCRIPTION_ID_META_KEY]: requestId } }
+                });
+            }, this._pushOptions.heartbeatIntervalMs);
+            if (typeof stream.heartbeatTimer === 'object' && 'unref' in stream.heartbeatTimer) {
+                (stream.heartbeatTimer as unknown as { unref: () => void }).unref();
+            }
         }
     }
 
     private _schedulePushPoll(stream: PushStream, event: InternalRegisteredEvent, initialNextPollMs?: number): void {
+        if (this._serverless) return;
         let currentInterval = initialNextPollMs ?? DEFAULT_POLL_MS;
         const tick = async () => {
             if (stream.closed) return;
@@ -1166,9 +1279,9 @@ export class ServerEventManager {
         }
 
         const { key, id } = await this._subscriptionKey(ctx, params.delivery.url, params.name, paramsResult.params);
-        const existing = this._webhookSubs.get(key);
+        const existing = await this._subscriptionStore.get(key);
         const isNew = !existing;
-        if (isNew && this._webhookSubs.size >= this._maxWebhookSubs) {
+        if (isNew && (await this._subscriptionStore.count()) >= this._maxWebhookSubs) {
             throw new ProtocolError(TOO_MANY_SUBSCRIPTIONS, `Webhook subscription limit (${this._maxWebhookSubs}) reached`);
         }
 
@@ -1219,7 +1332,7 @@ export class ServerEventManager {
         sub.deliveryStatus = { ...sub.deliveryStatus, active: true, failedSince: null };
 
         if (isNew) {
-            this._webhookSubs.set(key, sub);
+            await this._subscriptionStore.put(key, sub);
         }
 
         // Initial check tick.
@@ -1262,19 +1375,20 @@ export class ServerEventManager {
             throw new ProtocolError(paramsResult.error.code, paramsResult.error.message, paramsResult.error.data);
         }
         const { key } = await this._subscriptionKey(ctx, params.delivery.url, params.name, paramsResult.params);
-        const sub = this._webhookSubs.get(key);
+        const sub = await this._subscriptionStore.get(key);
         if (!sub) {
             throw new ProtocolError(SUBSCRIPTION_NOT_FOUND, `No subscription matches the supplied key`);
         }
         await this._teardownWebhookSub(sub, ctx);
-        this._webhookSubs.delete(key);
+        await this._subscriptionStore.delete(key);
         return {};
     }
 
     private _scheduleWebhookPoll(sub: WebhookSubscription, event: InternalRegisteredEvent, initialNextPollMs?: number): void {
+        if (this._serverless) return;
         let currentInterval = initialNextPollMs ?? DEFAULT_POLL_MS;
         const tick = async () => {
-            if (!this._webhookSubs.has(sub.key)) return;
+            if (!(await this._subscriptionStore.get(sub.key))) return;
             if (!sub.deliveryStatus.active) {
                 sub.pollTimer = setTimeout(tick, currentInterval);
                 return;
@@ -1433,12 +1547,17 @@ export class ServerEventManager {
 
     private _reapExpiredWebhooks(): void {
         const now = Date.now();
-        for (const [key, sub] of this._webhookSubs) {
-            if (sub.expiresAt <= now) {
-                void this._teardownWebhookSub(sub);
-                this._webhookSubs.delete(key);
+        void (async () => {
+            for (const name of this._events.keys()) {
+                const subs = await this._subscriptionStore.listByEvent(name);
+                for (const sub of subs) {
+                    if (sub.expiresAt <= now) {
+                        void this._teardownWebhookSub(sub);
+                        await this._subscriptionStore.delete(sub.key);
+                    }
+                }
             }
-        }
+        })();
     }
 
     private _sendActiveNotification(stream: PushStream, cursor: string | null, truncated: boolean): void {

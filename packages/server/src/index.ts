@@ -18,9 +18,11 @@ export type {
     EventTransformCallback,
     EventWebhookOptions,
     RegisteredEvent,
-    ServerEventManagerOptions
+    ServerEventManagerOptions,
+    WebhookSubscription,
+    WebhookSubscriptionStore
 } from './server/events.js';
-export { ServerEventManager } from './server/events.js';
+export { InMemoryWebhookSubscriptionStore, ServerEventManager } from './server/events.js';
 export type {
     AnyToolHandler,
     BaseToolCallback,
