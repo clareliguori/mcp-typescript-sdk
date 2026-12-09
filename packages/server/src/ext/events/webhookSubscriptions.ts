@@ -53,6 +53,8 @@ export interface WebhookDeps {
     // The longest TTL granted.
     readonly webhookTtlMs: number;
     readonly checkIntervalMs: number;
+    // The waits between delivery attempts; the engine's default without it.
+    readonly retryDelaysMs?: readonly number[];
     report(error: unknown): void;
 }
 
@@ -196,8 +198,17 @@ export class WebhookSubscriptions implements SubscriptionSource {
             store: deps.store,
             trustedOrigins: deps.trustedOrigins,
             onerror: error => deps.report(error),
-            watches: id => this.#watched.has(id)
+            watches: id => this.#watched.has(id),
+            ...(deps.retryDelaysMs === undefined ? {} : { retryDelaysMs: deps.retryDelaysMs })
         });
+    }
+
+    // Resolves once every fan-out pass and subscription task queued so far has run and the engine holds no message awaiting an answer; work they queue meanwhile is waited for too.
+    async settled(): Promise<void> {
+        do {
+            await Promise.all([...this.#byName.values(), ...this.#byId.values()]);
+            await this.#engine.settled();
+        } while (this.#byName.size > 0 || this.#byId.size > 0 || this.#engine.busy);
     }
 
     // What `maxSubscriptions` counts here: the subscriptions this process created and watches within their grant, and the creates still starting.

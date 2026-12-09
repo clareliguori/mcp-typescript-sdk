@@ -324,6 +324,14 @@ export interface EventsOptions {
     webhookTtlMs?: number;
     /** Sends webhook POSTs; set together with `webhookTtlMs`. */
     webhookSender?: WebhookSender;
+    /**
+     * The waits between the attempts of one webhook message (an event POST or a
+     * control body); after the last it is abandoned. An empty array makes one
+     * attempt only. For hosts that cannot keep timers running between requests,
+     * keep the total short and `await events.settled()`.
+     * @default [5000, 30000, 120000, 300000]
+     */
+    webhookRetryDelaysMs?: readonly number[];
     /** Where webhook subscriptions live; in memory by default. */
     webhookStore?: WebhookSubscriptionStore;
     /** Exact origins (`scheme://host:port`) exempt from the `https` and private-address rules for webhook URLs. For development. */

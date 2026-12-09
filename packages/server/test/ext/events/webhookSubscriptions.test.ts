@@ -2723,3 +2723,77 @@ describe('test hook', () => {
         expect(post.requests.map(request => [request.url, request.trusted])).toEqual([[url, true]]);
     });
 });
+
+describe('serverless hosts: settled() and webhookRetryDelaysMs', () => {
+    it('resolves settled() only once an emit has been delivered, from a process that did not create the subscription', async () => {
+        const store = new InMemoryWebhookSubscriptionStore();
+        const first = replica({ webhookStore: store });
+        first.events.registerEvent('e', { emitOnly: true, payloadSchema: P });
+        expect(subscribed(await client(first.events).subscribe()).id).toMatch(SUB_ID);
+
+        // A fresh process (a cold Lambda instance) on the same store, started later, emits and waits.
+        await vi.advanceTimersByTimeAsync(1000);
+        let answer!: (outcome: WebhookSendOutcome) => void;
+        const second = replica({ webhookStore: store, respond: () => new Promise(resolve => (answer = resolve)) });
+        const handle = second.events.registerEvent('e', { emitOnly: true, payloadSchema: P });
+        await handle.emit({ data: { n: 1 } });
+        let done = false;
+        const settled = second.events.settled().then(() => (done = true));
+        await second.post.until(1);
+        await settle();
+        expect(done).toBe(false);
+        answer({ status: 200, body: '' });
+        // The first delivery a process makes to an older subscription may be followed by a gap envelope; settled() waits for that too.
+        await vi.waitFor(async () => {
+            await settle();
+            if (!done) answer({ status: 200, body: '' });
+            expect(done).toBe(true);
+        });
+        await settled;
+        // The event, then a gap envelope: the second process cannot know whether the one before it held undelivered events.
+        expect(second.post.deliveries().map(request => bodyOf(request).type ?? 'event')).toEqual(['event', 'gap']);
+    });
+
+    it('waits out the configured retry delays, then abandons the event', async () => {
+        const { events, post } = replica({ webhookRetryDelaysMs: [100, 200], respond: echo(() => ({ status: 500, body: '' })) });
+        const handle = events.registerEvent('e', { emitOnly: true, payloadSchema: P });
+        await client(events).subscribe();
+        await handle.emit({ data: { n: 1 } });
+        let done = false;
+        const settled = events.settled().then(() => (done = true));
+        // The verification POST, then the first attempt.
+        await post.until(2);
+        await settle();
+        await vi.advanceTimersByTimeAsync(99);
+        expect(post.deliveries()).toHaveLength(1);
+        expect(done).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await post.until(3);
+        await settle();
+        expect(done).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
+        await post.until(4);
+        await vi.waitFor(async () => {
+            await settle();
+            expect(done).toBe(true);
+        });
+        await settled;
+        expect(post.deliveries()).toHaveLength(3);
+        expect(done).toBe(true);
+    });
+
+    it('makes a single attempt with an empty retry list, and rejects a delay that is not positive', () => {
+        expect(
+            () => new EventsExtension({ webhookTtlMs: 1000, webhookSender: echo() as never, getPrincipal, webhookRetryDelaysMs: [0] })
+        ).toThrow(TypeError);
+        expect(
+            () => new EventsExtension({ webhookTtlMs: 1000, webhookSender: echo() as never, getPrincipal, webhookRetryDelaysMs: [] })
+        ).not.toThrow();
+    });
+
+    it('resolves settled() at once without webhook delivery or pending work', async () => {
+        await new EventsExtension().settled();
+        const { events } = replica();
+        await events.settled();
+    });
+});

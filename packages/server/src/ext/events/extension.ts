@@ -155,6 +155,8 @@ export class EventsExtension implements ServerExtension {
         for (const name of DURATION_OPTIONS) assertPositive(name, options[name]);
         for (const name of WIRE_DURATION_OPTIONS) assertCount(name, options[name]);
         assertCount('maxSubscriptions', options.maxSubscriptions);
+        for (const [index, delay] of (options.webhookRetryDelaysMs ?? []).entries())
+            assertPositive(`webhookRetryDelaysMs[${index}]`, delay);
         assertPositive('emitBuffer.maxAgeMs', options.emitBuffer?.maxAgeMs);
         assertCount('emitBuffer.maxEvents', options.emitBuffer?.maxEvents);
         const pollSubscriptionTtlMs = options.pollSubscriptionTtlMs ?? DEFAULT_POLL_SUBSCRIPTION_TTL_MS;
@@ -203,6 +205,7 @@ export class EventsExtension implements ServerExtension {
                       trustedOrigins: this.#trustedOrigins,
                       webhookTtlMs,
                       checkIntervalMs: options.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS,
+                      ...(options.webhookRetryDelaysMs === undefined ? {} : { retryDelaysMs: [...options.webhookRetryDelaysMs] }),
                       report: error => this.#report(error)
                   });
         this.#webhooks = webhooks;
@@ -351,6 +354,22 @@ export class EventsExtension implements ServerExtension {
             }
         };
         return emitOnly;
+    }
+
+    /**
+     * Resolves once the webhook work started so far has finished: every emit's
+     * fan-out has read the store, and every event POST and control body
+     * (`gap`, `terminated`) has been acknowledged or abandoned, retries
+     * included. Work started while it waits is waited for too. For hosts that
+     * freeze or end the process once a request is answered (AWS Lambda,
+     * Cloudflare Workers): `await` it after `emit()` and before returning, and
+     * set `webhookRetryDelaysMs` so retries fit the invocation. Without
+     * webhook delivery it resolves at once. A subscription whose delivery is
+     * suspended keeps it waiting until a refresh resumes it, so bound the wait
+     * with the host's own deadline.
+     */
+    async settled(): Promise<void> {
+        await this.#webhooks?.settled();
     }
 
     // Runs `serve` only on a server bound to 2026-07-28 or later; the request's `_meta` envelope does not decide.
